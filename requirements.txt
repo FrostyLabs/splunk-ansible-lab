@@ -1,0 +1,19 @@
+# Ansible Windows Support
+pywinrm>=0.4.3
+
+# Additional WinRM dependencies
+requests>=2.31.0
+requests-ntlm>=1.2.0
+
+# Updated cryptography to suppress warnings
+cryptography>=41.0.0
+
+# Updated spnego for better NTLM support
+pyspnego>=0.10.0
+
+# Kerberos support (optional, for domain authentication)
+# Uncomment if you need Kerberos authentication:
+# pywinrm[kerberos]>=0.4.3
+
+# Ansible itself (if not installed system-wide)
+ansible>=2.15.0

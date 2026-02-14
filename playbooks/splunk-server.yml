@@ -1,0 +1,249 @@
+---
+# Ansible Playbook: Install Splunk Free Edition on Ubuntu
+# Target: Ubuntu 22.04/24.04
+# Splunk Version: 9.3.0 (Latest 9.x)
+
+- name: Install Splunk Free Edition
+  hosts: splunk_servers
+  become: yes
+
+  vars:
+    # Splunk version and download configuration
+    splunk_version: "9.3.0"
+    splunk_build: "51ccf43db5bd"
+    splunk_package: "splunk-{{ splunk_version }}-{{ splunk_build }}-linux-2.6-amd64.deb"
+    splunk_download_url: "https://download.splunk.com/products/splunk/releases/{{ splunk_version }}/linux/{{ splunk_package }}"
+
+    # Installation paths and user configuration
+    splunk_home: "/opt/splunk"
+    splunk_user: "splunk"
+    splunk_group: "splunk"
+
+    # Email alert security - restrict allowed domains for email alerts
+    # Set to "*" to allow all domains, or specify comma-separated list
+    splunk_allowed_email_domains: "localhost"
+
+    # Temporary download location
+    download_dir: "/tmp"
+
+  # Admin password is configured in inventory.yml or via environment variable
+
+  tasks:
+    # Pre-installation: Check if Splunk is already installed
+    - name: Check if Splunk is already installed
+      stat:
+        path: "{{ splunk_home }}/bin/splunk"
+      register: splunk_installed
+
+    # ======================
+    # System Configuration
+    # ======================
+
+    - name: Set hostname to siem
+      hostname:
+        name: siem
+
+    - name: Update /etc/hosts with new hostname
+      lineinfile:
+        path: /etc/hosts
+        regexp: '^127\.0\.1\.1'
+        line: '127.0.1.1 siem'
+        state: present
+
+    - name: Install keyboard-configuration package
+      apt:
+        name: keyboard-configuration
+        state: present
+        update_cache: yes
+
+    - name: Set keyboard layout to Swiss German (ch)
+      lineinfile:
+        path: /etc/default/keyboard
+        regexp: '^XKBLAYOUT='
+        line: 'XKBLAYOUT="ch"'
+        state: present
+
+    - name: Set keyboard variant to Swiss German
+      lineinfile:
+        path: /etc/default/keyboard
+        regexp: '^XKBVARIANT='
+        line: 'XKBVARIANT="de_nodeadkeys"'
+        state: present
+
+    - name: Apply keyboard configuration
+      command: setupcon
+      changed_when: false
+      failed_when: false
+
+    # Pre-installation: Update apt cache
+    - name: Update apt package cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      when: not splunk_installed.stat.exists
+
+    # Pre-installation: Install dependencies
+    - name: Install required dependencies
+      apt:
+        name:
+          - wget
+          - acl
+        state: present
+      when: not splunk_installed.stat.exists
+
+    # User Management: Create dedicated splunk user
+    - name: Create splunk group
+      group:
+        name: "{{ splunk_group }}"
+        state: present
+        system: yes
+      when: not splunk_installed.stat.exists
+
+    - name: Create splunk user
+      user:
+        name: "{{ splunk_user }}"
+        group: "{{ splunk_group }}"
+        system: yes
+        shell: /bin/bash
+        home: "{{ splunk_home }}"
+        create_home: no
+        comment: "Splunk Service User"
+      when: not splunk_installed.stat.exists
+
+    # Download: Get Splunk package
+    - name: Download Splunk Free package
+      get_url:
+        url: "{{ splunk_download_url }}"
+        dest: "{{ download_dir }}/{{ splunk_package }}"
+        mode: '0644'
+        timeout: 300
+      when: not splunk_installed.stat.exists
+
+    # Installation: Install Splunk from .deb package
+    - name: Install Splunk from .deb package
+      apt:
+        deb: "{{ download_dir }}/{{ splunk_package }}"
+        state: present
+      when: not splunk_installed.stat.exists
+
+    # Post-installation: Set ownership
+    - name: Set ownership of Splunk home directory
+      file:
+        path: "{{ splunk_home }}"
+        owner: "{{ splunk_user }}"
+        group: "{{ splunk_group }}"
+        recurse: yes
+      when: not splunk_installed.stat.exists
+
+    # Configuration: Accept license and start Splunk with admin password
+    - name: Start Splunk and accept license
+      command: "{{ splunk_home }}/bin/splunk start --accept-license --answer-yes --no-prompt --seed-passwd {{ splunk_admin_password }}"
+      become_user: "{{ splunk_user }}"
+      when: not splunk_installed.stat.exists
+      register: splunk_start
+      no_log: true  # Don't log the password
+
+    # Configuration: Enable boot-start
+    - name: Enable Splunk to start at boot
+      command: "{{ splunk_home }}/bin/splunk enable boot-start -user {{ splunk_user }} --accept-license --answer-yes"
+      when: not splunk_installed.stat.exists
+
+    # Wait for Splunk to be fully ready for management commands
+    - name: Wait for Splunk web interface to be available
+      wait_for:
+        port: 8000
+        host: localhost
+        delay: 5
+        timeout: 60
+      when: splunk_start.changed
+
+    - name: Wait for Splunk management port to be available
+      wait_for:
+        port: 8089
+        host: localhost
+        delay: 2
+        timeout: 60
+      when: splunk_start.changed
+
+    # Security Configuration: Configure allowed email domains
+    - name: Create system/local directory if it doesn't exist
+      file:
+        path: "{{ splunk_home }}/etc/system/local"
+        state: directory
+        owner: "{{ splunk_user }}"
+        group: "{{ splunk_group }}"
+        mode: '0755'
+
+    - name: Configure allowed email domains in alert_actions.conf
+      ini_file:
+        path: "{{ splunk_home }}/etc/system/local/alert_actions.conf"
+        section: email
+        option: allowedDomainList
+        value: "{{ splunk_allowed_email_domains }}"
+        owner: "{{ splunk_user }}"
+        group: "{{ splunk_group }}"
+        mode: '0644'
+      notify: Restart Splunk
+
+    # Receiving Configuration: Enable receiving for Windows forwarders
+    - name: Enable receiving on port 9997 for log forwarders
+      command: "{{ splunk_home }}/bin/splunk enable listen 9997 -auth admin:{{ splunk_admin_password }}"
+      become_user: "{{ splunk_user }}"
+      register: enable_receiving
+      changed_when: enable_receiving.rc == 0
+      # rc=0: success, rc=22: already exists (both are OK)
+      failed_when: enable_receiving.rc != 0 and enable_receiving.rc != 22
+      # Temporarily removed no_log for debugging
+
+    # Index Configuration: Create windows index for Windows event logs
+    - name: Create windows index for Windows event logs
+      command: "{{ splunk_home }}/bin/splunk add index windows -auth admin:{{ splunk_admin_password }}"
+      become_user: "{{ splunk_user }}"
+      register: create_windows_index
+      changed_when: create_windows_index.rc == 0
+      # rc=0: success, rc=22: already exists (both are OK)
+      failed_when: create_windows_index.rc != 0 and create_windows_index.rc != 22
+      # Temporarily removed no_log for debugging
+
+    - name: Create linux index for Linux logs
+      command: "{{ splunk_home }}/bin/splunk add index linux -auth admin:{{ splunk_admin_password }}"
+      become_user: "{{ splunk_user }}"
+      register: create_linux_index
+      changed_when: create_linux_index.rc == 0
+      # rc=0: success, rc=22: already exists (both are OK)
+      failed_when: create_linux_index.rc != 0 and create_linux_index.rc != 22
+      # Temporarily removed no_log for debugging
+
+    # Cleanup: Remove downloaded package
+    - name: Remove downloaded Splunk package
+      file:
+        path: "{{ download_dir }}/{{ splunk_package }}"
+        state: absent
+      when: not splunk_installed.stat.exists
+
+    # Verification: Check Splunk service status
+    - name: Verify Splunk is running
+      command: "{{ splunk_home }}/bin/splunk status"
+      become_user: "{{ splunk_user }}"
+      register: splunk_service
+      changed_when: false
+      failed_when: false
+
+    # Display installation summary
+    - name: Display installation summary
+      debug:
+        msg:
+          - "Splunk Free Edition installation completed successfully!"
+          - "Splunk Home: {{ splunk_home }}"
+          - "Splunk User: {{ splunk_user }}"
+          - "Web Interface: http://{{ ansible_host }}:8000"
+          - "Default Username: admin"
+          - "Password: {{ splunk_admin_password }}"
+          - "Service Status: {{ splunk_service.stdout }}"
+          - "Receiving Port: 9997 (enabled for forwarders)"
+          - "Indexes Created: windows, linux"
+
+  handlers:
+    - name: Restart Splunk
+      command: "{{ splunk_home }}/bin/splunk restart"
+      become_user: "{{ splunk_user }}"

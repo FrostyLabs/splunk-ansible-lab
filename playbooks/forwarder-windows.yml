@@ -1,0 +1,200 @@
+---
+# Ansible Playbook: Install Splunk Universal Forwarder on Windows
+# Target: Windows Server 2019/2022
+# Splunk UF Version: 9.3.0
+
+- name: Install Splunk Universal Forwarder and Sysmon on Windows
+  hosts: windows_hosts
+  gather_facts: yes
+
+  vars:
+    # Splunk Universal Forwarder configuration
+    splunk_uf_version: "9.3.0"
+    splunk_uf_build: "51ccf43db5bd"
+    splunk_uf_package: "splunkforwarder-{{ splunk_uf_version }}-{{ splunk_uf_build }}-x64-release.msi"
+    splunk_uf_download_url: "https://download.splunk.com/products/universalforwarder/releases/{{ splunk_uf_version }}/windows/{{ splunk_uf_package }}"
+    splunk_uf_install_path: "C:\\Program Files\\SplunkUniversalForwarder"
+    splunk_uf_temp_path: "C:\\Windows\\Temp"
+
+    # Sysmon configuration
+    sysmon_version: "15.15"
+    sysmon_download_url: "https://download.sysinternals.com/files/Sysmon.zip"
+    sysmon_config_url: "https://raw.githubusercontent.com/SwiftOnSecurity/sysmon-config/master/sysmonconfig-export.xml"
+    sysmon_temp_path: "C:\\Windows\\Temp\\Sysmon"
+    sysmon_install_path: "C:\\Program Files\\Sysmon"
+
+  tasks:
+    # ======================
+    # Splunk Universal Forwarder Installation
+    # ======================
+
+    - name: Check if Splunk Universal Forwarder is already installed
+      win_service:
+        name: SplunkForwarder
+      register: splunk_service
+      failed_when: false
+
+    - name: Display Splunk UF installation status
+      debug:
+        msg: "Splunk Universal Forwarder is {{ 'already installed' if splunk_service.exists else 'not installed' }}"
+
+    - name: Create temporary directory for downloads
+      win_file:
+        path: "{{ splunk_uf_temp_path }}"
+        state: directory
+      when: not splunk_service.exists
+
+    - name: Download Splunk Universal Forwarder
+      win_get_url:
+        url: "{{ splunk_uf_download_url }}"
+        dest: "{{ splunk_uf_temp_path }}\\{{ splunk_uf_package }}"
+        timeout: 300
+      when: not splunk_service.exists
+
+    - name: Install Splunk Universal Forwarder
+      win_package:
+        path: "{{ splunk_uf_temp_path }}\\{{ splunk_uf_package }}"
+        product_id: "{B1622BB3-41A8-4C61-B97A-FE59CB0FDF46}"
+        arguments:
+          - RECEIVING_INDEXER={{ splunk_indexer }}:{{ splunk_indexer_port }}
+          - AGREETOLICENSE=Yes
+          - LAUNCHSPLUNK=1
+          - SERVICESTARTTYPE=auto
+        state: present
+      when: not splunk_service.exists
+      register: splunk_install
+
+    - name: Wait for Splunk service to start
+      win_service:
+        name: SplunkForwarder
+        state: started
+      when: splunk_install.changed
+
+    # ======================
+    # Sysmon Installation
+    # ======================
+
+    - name: Check if Sysmon is already installed
+      win_service:
+        name: Sysmon64
+      register: sysmon_service
+      failed_when: false
+
+    - name: Display Sysmon installation status
+      debug:
+        msg: "Sysmon is {{ 'already installed' if sysmon_service.exists else 'not installed' }}"
+
+    - name: Create Sysmon temporary directory
+      win_file:
+        path: "{{ sysmon_temp_path }}"
+        state: directory
+      when: not sysmon_service.exists
+
+    - name: Download Sysmon
+      win_get_url:
+        url: "{{ sysmon_download_url }}"
+        dest: "{{ sysmon_temp_path }}\\Sysmon.zip"
+      when: not sysmon_service.exists
+
+    - name: Extract Sysmon ZIP file
+      win_unzip:
+        src: "{{ sysmon_temp_path }}\\Sysmon.zip"
+        dest: "{{ sysmon_temp_path }}"
+      when: not sysmon_service.exists
+
+    - name: Download Sysmon configuration (SwiftOnSecurity)
+      win_get_url:
+        url: "{{ sysmon_config_url }}"
+        dest: "{{ sysmon_temp_path }}\\sysmonconfig.xml"
+      when: not sysmon_service.exists
+
+    - name: Install Sysmon
+      win_command: "{{ sysmon_temp_path }}\\Sysmon64.exe -accepteula -i {{ sysmon_temp_path }}\\sysmonconfig.xml"
+      when: not sysmon_service.exists
+      register: sysmon_install
+
+    - name: Verify Sysmon service is running
+      win_service:
+        name: Sysmon64
+        state: started
+      when: sysmon_install.changed
+
+    # ======================
+    # Configure Splunk Inputs
+    # ======================
+
+    - name: Create Splunk local configuration directory
+      win_file:
+        path: "{{ splunk_uf_install_path }}\\etc\\system\\local"
+        state: directory
+
+    - name: Deploy inputs.conf for Windows Event Logs
+      win_copy:
+        content: |
+          # Windows Event Log Inputs
+          [WinEventLog://Security]
+          disabled = 0
+          index = windows
+          sourcetype = WinEventLog:Security
+
+          [WinEventLog://System]
+          disabled = 0
+          index = windows
+          sourcetype = WinEventLog:System
+
+          [WinEventLog://Application]
+          disabled = 0
+          index = windows
+          sourcetype = WinEventLog:Application
+
+          # Sysmon Event Logs
+          [WinEventLog://Microsoft-Windows-Sysmon/Operational]
+          disabled = 0
+          index = windows
+          sourcetype = WinEventLog:Sysmon
+          renderXml = true
+        dest: "{{ splunk_uf_install_path }}\\etc\\system\\local\\inputs.conf"
+      notify: Restart Splunk Forwarder
+
+    - name: Deploy outputs.conf for forwarding configuration
+      win_copy:
+        content: |
+          # Forward to Splunk Indexer
+          [tcpout]
+          defaultGroup = siem_indexers
+
+          [tcpout:siem_indexers]
+          server = {{ splunk_indexer }}:{{ splunk_indexer_port }}
+        dest: "{{ splunk_uf_install_path }}\\etc\\system\\local\\outputs.conf"
+      notify: Restart Splunk Forwarder
+
+    # ======================
+    # Verification
+    # ======================
+
+    - name: Verify Splunk Universal Forwarder service status
+      win_service:
+        name: SplunkForwarder
+      register: final_splunk_status
+
+    - name: Verify Sysmon service status
+      win_service:
+        name: Sysmon64
+      register: final_sysmon_status
+
+    - name: Display installation summary
+      debug:
+        msg:
+          - "Splunk Universal Forwarder installation completed successfully!"
+          - "Splunk UF Status: {{ final_splunk_status.state }}"
+          - "Splunk UF Start Mode: {{ final_splunk_status.start_mode }}"
+          - "Sysmon Status: {{ final_sysmon_status.state }}"
+          - "Sysmon Start Mode: {{ final_sysmon_status.start_mode }}"
+          - "Forwarding to: {{ splunk_indexer }}:{{ splunk_indexer_port }}"
+          - "Logs forwarded: Windows Security, System, Application, Sysmon"
+
+  handlers:
+    - name: Restart Splunk Forwarder
+      win_service:
+        name: SplunkForwarder
+        state: restarted

@@ -1,0 +1,321 @@
+---
+# Ansible Playbook: Install Splunk Universal Forwarder on Linux
+# Target: Ubuntu 22.04/24.04
+# Splunk UF Version: 9.3.0
+
+- name: Install Splunk Universal Forwarder and Auditd on Linux
+  hosts: linux_hosts
+  become: yes
+
+  vars:
+    # Splunk Universal Forwarder configuration
+    splunk_uf_version: "9.3.0"
+    splunk_uf_build: "51ccf43db5bd"
+    splunk_uf_package: "splunkforwarder-{{ splunk_uf_version }}-{{ splunk_uf_build }}-linux-2.6-amd64.deb"
+    splunk_uf_download_url: "https://download.splunk.com/products/universalforwarder/releases/{{ splunk_uf_version}}/linux/{{ splunk_uf_package }}"
+    splunk_uf_home: "/opt/splunkforwarder"
+    splunk_user: "splunkfwd"
+    splunk_group: "splunkfwd"
+
+    # Default admin password for Splunk UF
+    splunk_admin_password: "ChangeMeForwarder123!"
+
+    # Temporary download location
+    download_dir: "/tmp"
+
+  tasks:
+    # ======================
+    # Pre-Installation
+    # ======================
+
+    - name: Check if Splunk Universal Forwarder is already installed
+      stat:
+        path: "{{ splunk_uf_home }}/bin/splunk"
+      register: splunk_uf_installed
+
+    - name: Display Splunk UF installation status
+      debug:
+        msg: "Splunk Universal Forwarder is {{ 'already installed' if splunk_uf_installed.stat.exists else 'not installed' }}"
+
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      when: not splunk_uf_installed.stat.exists
+
+    - name: Install dependencies (always ensure acl is present)
+      apt:
+        name:
+          - wget
+          - acl
+        state: present
+
+    # ======================
+    # Splunk Universal Forwarder Installation
+    # ======================
+
+    - name: Download Splunk Universal Forwarder
+      get_url:
+        url: "{{ splunk_uf_download_url }}"
+        dest: "{{ download_dir }}/{{ splunk_uf_package }}"
+        mode: '0644'
+        timeout: 300
+      when: not splunk_uf_installed.stat.exists
+
+    - name: Install Splunk Universal Forwarder
+      apt:
+        deb: "{{ download_dir }}/{{ splunk_uf_package }}"
+        state: present
+      when: not splunk_uf_installed.stat.exists
+
+    - name: Add splunkfwd user to adm group for log file access
+      user:
+        name: "{{ splunk_user }}"
+        groups: adm
+        append: yes
+      when: not splunk_uf_installed.stat.exists
+
+    - name: Create user-seed.conf for initial password
+      copy:
+        dest: "{{ splunk_uf_home }}/etc/system/local/user-seed.conf"
+        content: |
+          [user_info]
+          USERNAME = admin
+          PASSWORD = {{ splunk_admin_password }}
+        owner: "{{ splunk_user }}"
+        group: "{{ splunk_user }}"
+        mode: '0600'
+      when: not splunk_uf_installed.stat.exists
+
+    - name: Enable Splunk UF to start at boot
+      command: "{{ splunk_uf_home }}/bin/splunk enable boot-start -user {{ splunk_user }} --accept-license --answer-yes --seed-passwd {{ splunk_admin_password }}"
+      when: not splunk_uf_installed.stat.exists
+
+    - name: Ensure Splunk UF service is started and enabled
+      systemd:
+        name: SplunkForwarder
+        state: started
+        enabled: yes
+      when: not splunk_uf_installed.stat.exists
+
+    # ======================
+    # Auditd Installation and Configuration
+    # ======================
+
+    - name: Check if auditd is installed
+      command: dpkg -l auditd
+      register: auditd_check
+      changed_when: false
+      failed_when: false
+
+    - name: Install auditd
+      apt:
+        name: auditd
+        state: present
+      when: auditd_check.rc != 0
+
+    - name: Create auditd rules directory
+      file:
+        path: /etc/audit/rules.d
+        state: directory
+        mode: '0755'
+
+    - name: Deploy auditd security rules
+      copy:
+        content: |
+          ## Splunk Security Audit Rules
+
+          # File System Monitoring
+          -w /etc/passwd -p wa -k identity
+          -w /etc/group -p wa -k identity
+          -w /etc/shadow -p wa -k identity
+          -w /etc/gshadow -p wa -k identity
+          -w /etc/sudoers -p wa -k actions
+          -w /etc/sudoers.d/ -p wa -k actions
+          -w /etc/ssh/sshd_config -p wa -k sshd
+
+          # Monitor changes to system configuration
+          -w /etc/hosts -p wa -k network_modifications
+          -w /etc/network/ -p wa -k network_modifications
+          -w /etc/sysctl.conf -p wa -k system_config
+
+          # Process Monitoring
+          -a always,exit -F arch=b64 -S execve -k exec
+          -a always,exit -F arch=b32 -S execve -k exec
+
+          # Network Monitoring
+          -a always,exit -F arch=b64 -S socket -S connect -k network
+          -a always,exit -F arch=b32 -S socket -S connect -k network
+
+          # Login/Logout Monitoring
+          -w /var/log/lastlog -p wa -k logins
+          -w /var/run/faillock/ -p wa -k logins
+          -w /var/log/wtmp -p wa -k session
+          -w /var/log/btmp -p wa -k session
+
+          # Privilege Escalation
+          -a always,exit -F arch=b64 -S setuid -S setgid -S setreuid -S setregid -k privilege_escalation
+          -a always,exit -F arch=b32 -S setuid -S setgid -S setreuid -S setregid -k privilege_escalation
+
+          # File Deletion Monitoring
+          -a always,exit -F arch=b64 -S unlink -S unlinkat -S rename -S renameat -k delete
+          -a always,exit -F arch=b32 -S unlink -S unlinkat -S rename -S renameat -k delete
+        dest: /etc/audit/rules.d/splunk-audit.rules
+        mode: '0640'
+      notify: Restart auditd
+
+    - name: Load auditd rules
+      command: augenrules --load
+      changed_when: false
+
+    - name: Enable and start auditd service
+      systemd:
+        name: auditd
+        enabled: yes
+        state: started
+
+    # ======================
+    # Configure Splunk Inputs
+    # ======================
+
+    - name: Ensure splunkfwd user is in adm group for log file access
+      user:
+        name: "{{ splunk_user }}"
+        groups: adm
+        append: yes
+
+    - name: Create Splunk local configuration directory
+      file:
+        path: "{{ splunk_uf_home }}/etc/system/local"
+        state: directory
+        owner: "{{ splunk_user }}"
+        group: "{{ splunk_group }}"
+        mode: '0755'
+
+    - name: Check if nginx is installed
+      stat:
+        path: /var/log/nginx
+      register: nginx_present
+
+    - name: Check if apache is installed
+      stat:
+        path: /var/log/apache2
+      register: apache_present
+
+    - name: Deploy inputs.conf for Linux logs
+      copy:
+        content: |
+          # System Logs
+          [monitor:///var/log/syslog]
+          disabled = false
+          index = linux
+          sourcetype = syslog
+
+          [monitor:///var/log/auth.log]
+          disabled = false
+          index = linux
+          sourcetype = linux_secure
+
+          [monitor:///var/log/kern.log]
+          disabled = false
+          index = linux
+          sourcetype = linux_messages
+
+          # Auditd Security Logs
+          [monitor:///var/log/audit/audit.log]
+          disabled = false
+          index = linux
+          sourcetype = linux_audit
+
+          {% if nginx_present.stat.exists %}
+          # Nginx Logs
+          [monitor:///var/log/nginx/access.log]
+          disabled = false
+          index = linux
+          sourcetype = nginx:access
+
+          [monitor:///var/log/nginx/error.log]
+          disabled = false
+          index = linux
+          sourcetype = nginx:error
+          {% endif %}
+
+          {% if apache_present.stat.exists %}
+          # Apache Logs
+          [monitor:///var/log/apache2/access.log]
+          disabled = false
+          index = linux
+          sourcetype = apache:access
+
+          [monitor:///var/log/apache2/error.log]
+          disabled = false
+          index = linux
+          sourcetype = apache:error
+          {% endif %}
+        dest: "{{ splunk_uf_home }}/etc/system/local/inputs.conf"
+        owner: "{{ splunk_user }}"
+        group: "{{ splunk_group }}"
+        mode: '0644'
+      notify: Restart Splunk UF
+
+    - name: Deploy outputs.conf for forwarding configuration
+      copy:
+        content: |
+          # Forward to Splunk Indexer
+          [tcpout]
+          defaultGroup = siem_indexers
+
+          [tcpout:siem_indexers]
+          server = {{ splunk_indexer }}:{{ splunk_indexer_port }}
+        dest: "{{ splunk_uf_home }}/etc/system/local/outputs.conf"
+        owner: "{{ splunk_user }}"
+        group: "{{ splunk_group }}"
+        mode: '0644'
+      notify: Restart Splunk UF
+
+    # ======================
+    # Cleanup
+    # ======================
+
+    - name: Remove downloaded Splunk package
+      file:
+        path: "{{ download_dir }}/{{ splunk_uf_package }}"
+        state: absent
+      when: not splunk_uf_installed.stat.exists
+
+    # ======================
+    # Verification
+    # ======================
+
+    - name: Verify Splunk UF service status
+      systemd:
+        name: SplunkForwarder
+      register: final_splunk_uf_status
+      failed_when: false
+
+    - name: Verify auditd service status
+      systemd:
+        name: auditd
+      register: final_auditd_status
+
+    - name: Display installation summary
+      debug:
+        msg:
+          - "Splunk Universal Forwarder installation completed successfully!"
+          - "Splunk UF Home: {{ splunk_uf_home }}"
+          - "Splunk UF Status: {{ final_splunk_uf_status.status.ActiveState | default('unknown') }}"
+          - "Auditd Status: {{ final_auditd_status.status.ActiveState }}"
+          - "Forwarding to: {{ splunk_indexer }}:{{ splunk_indexer_port }}"
+          - "Logs forwarded: System, Auth, Kern, Auditd{% if nginx_present.stat.exists %}, Nginx{% endif %}{% if apache_present.stat.exists %}, Apache{% endif %}"
+          - "Index: linux"
+
+  handlers:
+    - name: Restart Splunk UF
+      systemd:
+        name: SplunkForwarder
+        state: restarted
+
+    - name: Restart auditd
+      systemd:
+        name: auditd
+        state: restarted

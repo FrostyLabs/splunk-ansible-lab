@@ -1,0 +1,62 @@
+---
+# Ansible Inventory for Splunk Installation
+
+all:
+  children:
+    splunk_servers:
+      hosts:
+        splunk-host:
+          ansible_host: 192.168.139.20
+          ansible_user: vagrant
+          ansible_become: yes
+          ansible_become_method: sudo
+
+          # Splunk admin password (CHANGE THIS!)
+          # Set directly here, or override with: export SPLUNK_ADMIN_PASSWORD="YourPassword"
+          splunk_admin_password: "{{ lookup('env', 'SPLUNK_ADMIN_PASSWORD') | default('Admin123!', true) }}"
+
+          # Allowed email domains for alerts (comma-separated)
+          # Examples: "example.com", "example.com,example.org", or "*" for all domains
+          splunk_allowed_email_domains: "frostylabs.local"
+
+    windows_hosts:
+      vars:
+        # Windows credentials - Domain Admin account (CHANGE THIS!)
+        ansible_user: "FROSTYLABS\\Administrator"
+        ansible_password: "StrongPass123!"
+
+        # WinRM connection settings
+        ansible_connection: winrm
+        ansible_winrm_transport: ntlm
+        ansible_winrm_server_cert_validation: ignore
+        ansible_port: 5986
+        ansible_winrm_scheme: https
+
+        # Disable become for Windows (we're already admin)
+        ansible_become: no
+
+        # Splunk configuration
+        splunk_indexer: "siem.frostylabs.local"
+        splunk_indexer_port: 9997
+
+      hosts:
+        win-dc01:
+          ansible_host: 192.168.139.10
+
+        win-srv01:
+          ansible_host: 192.168.139.11
+
+    linux_hosts:
+      vars:
+        # SSH connection (same as splunk_servers)
+        ansible_user: vagrant
+        ansible_become: yes
+        ansible_become_method: sudo
+
+        # Splunk configuration
+        splunk_indexer: "siem.frostylabs.local"
+        splunk_indexer_port: 9997
+
+      hosts:
+        linux-srv01:
+          ansible_host: 192.168.139.14

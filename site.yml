@@ -1,0 +1,62 @@
+---
+# Master playbook to deploy complete SIEM environment
+# This executes all playbooks in the correct order:
+# 1. Splunk Enterprise Server
+# 2. Windows Forwarders (Splunk UF + Sysmon)
+# 3. Linux Forwarders (Splunk UF + Auditd)
+
+- name: Deploy Complete SIEM Environment
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Display deployment plan
+      debug:
+        msg:
+          - "=========================================="
+          - "SIEM Lab - Complete Deployment"
+          - "=========================================="
+          - ""
+          - "This will deploy:"
+          - "  1. Splunk Enterprise Server (192.168.139.20)"
+          - "  2. Windows Forwarders (win-dc01, win-srv01)"
+          - "  3. Linux Forwarders (linux-srv01)"
+          - ""
+          - "Press Ctrl+C to abort, or wait 5 seconds to continue..."
+          - "=========================================="
+
+    - name: Pause for confirmation
+      pause:
+        seconds: 5
+
+# Deploy Splunk Enterprise Server
+- import_playbook: playbooks/splunk-server.yml
+
+# Deploy Windows Forwarders
+- import_playbook: playbooks/forwarder-windows.yml
+
+# Deploy Linux Forwarders
+- import_playbook: playbooks/forwarder-linux.yml
+
+# Summary
+- name: Deployment Summary
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Display completion message
+      debug:
+        msg:
+          - "=========================================="
+          - "SIEM Lab Deployment Complete!"
+          - "=========================================="
+          - ""
+          - "Splunk Web Interface:"
+          - "  URL: http://192.168.139.20:8000"
+          - "  Username: admin"
+          - "  Password: Admin123!"
+          - ""
+          - "Verify deployment:"
+          - "  ./scripts/verify-forwarders.sh"
+          - ""
+          - "Or search in Splunk:"
+          - "  index=* | stats count by host index"
+          - "=========================================="
