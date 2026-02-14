@@ -52,11 +52,11 @@ Edit `inventory.yml` and update passwords for your environment:
 
 ```yaml
 # Splunk admin password
-splunk_admin_password: "Admin123!"
+splunk_admin_password: "YourSplunkPassword"
 
 # Windows domain admin credentials
 ansible_user: "YOURDOMAIN\\Administrator"
-ansible_password: "StrongPass123!"
+ansible_password: "YourWindowsPassword"
 ```
 
 ### 3. Deploy
